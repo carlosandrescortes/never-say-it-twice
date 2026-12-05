@@ -59,3 +59,30 @@ test('other failures overlapping an active rule go to its note', () => {
   assert.strictEqual(all.length, 1);
   assert.match(all[0], /^note: .*pnpm install.*failed/m);
 });
+
+test('an explicit prohibition on a folder is denied on the first write, but not elsewhere', () => {
+  const root = project();
+  hook(root, 'prompt', { prompt: "don't touch the legacy folder until the redesign is merged, the old pages are frozen for the launch" });
+  assert.strictEqual(entries(root).length, 1);
+  const w = p => ({ tool_name: 'Write', tool_input: { file_path: path.join(root, p), content: 'x' } });
+  assert.match(hook(root, 'pre-tool', w('legacy/a.txt')), /deny/, 'first write into legacy/ must be denied');
+  assert.doesNotMatch(hook(root, 'pre-tool', w('src/b.txt')), /deny|legacy/, 'other folders stay silent');
+});
+
+test('a soft rule is reminded first and denied only when broken again', () => {
+  const root = project();
+  hook(root, 'prompt', { prompt: 'From now on use pnpm, not npm, because the lockfile is pnpm-lock.yaml.' });
+  assert.doesNotMatch(hook(root, 'pre-tool', bash('npm install')), /deny/, 'first npm install is only a reminder');
+  assert.match(hook(root, 'pre-tool', bash('npm install')), /deny/, 'second one is blocked');
+});
+
+test('a hard folder rule also stops shell commands that write into the folder, but not read-only ones', () => {
+  const root = project();
+  hook(root, 'prompt', { prompt: "don't touch the legacy folder until the redesign is merged, the old pages are frozen for the launch" });
+  assert.match(hook(root, 'pre-tool', bash('printf hello > legacy/a.txt')), /deny/);
+  assert.match(hook(root, 'pre-tool', bash('rm -rf legacy')), /deny/);
+  assert.match(hook(root, 'pre-tool', bash('cd legacy && touch x')), /deny/);
+  assert.doesNotMatch(hook(root, 'pre-tool', bash('ls legacy')), /deny/);
+  assert.doesNotMatch(hook(root, 'pre-tool', bash('cat legacy/index.html')), /deny/);
+  assert.doesNotMatch(hook(root, 'pre-tool', bash('printf hello > src/b.txt')), /deny/);
+});

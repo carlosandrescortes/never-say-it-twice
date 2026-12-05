@@ -66,6 +66,8 @@ const STOP = new Set(('the a an to and or of in on for with is are be it this th
 const toks = s => (s.toLowerCase().replace(/don't|do not/g, ' ').match(/[a-z0-9_.\/-]{2,}/g) || []).filter(t => !STOP.has(t));
 const jaccard = (a, b) => { const A = new Set(a), B = new Set(b); if (!A.size || !B.size) return 0; let n = 0; A.forEach(x => B.has(x) && n++); return n / (A.size + B.size - n); };
 const NEG = /\b(don'?t|do not|never|must not|mustn'?t|stop|avoid|no more|leave\b.*\balone|not allowed)\b/i;
+// an explicit prohibition is denied on the first attempt; softer rules are reminded once, then denied
+const HARD = /\b(don'?t|do not|never|must not|mustn'?t|not allowed|off[- ]?limits|frozen|leave\b.*\balone)\b/i;
 const TRIGGER = /\b(from now on|going forward|we agreed|we('| a)re agreed|agreed|always|never|don'?t|do not|must not|mustn'?t|stop (using|doing|running)|leave\b.*\balone|no more|until\b.*\b(merged|released|shipped|landed|done|finished|fixed)|remember (that|to))\b/i;
 
 function globRe(g) {
@@ -119,6 +121,10 @@ function inferScope(root, s) {
     else if (p.endsWith('/') || (exists(root, p) && fs.statSync(path.resolve(root, p)).isDirectory())) out.add(p.replace(/\/$/, '') + '/**');
     else out.add(p);
   }
+  if (!out.size) { // "the legacy folder" -> legacy/**, even before the folder exists
+    const fm = /(?:\bthe\s+)?([A-Za-z0-9_.-]{2,40})\s+(?:folder|directory|dir)\b/i.exec(s) || /\b(?:folder|directory|dir)\s+[`'"]?([A-Za-z0-9_./-]{2,40})/i.exec(s);
+    if (fm && !/^(the|this|that|a|an|new|old|whole|entire|same|my|our|your|any|every|each)$/i.test(fm[1])) out.add(fm[1].replace(/\/$/, '') + '/**');
+  }
   if (!out.size) { // "the checkout page" -> a folder named checkout
     const dirs = []; (function walk(d, depth) { if (depth > 3 || dirs.length > 1500) return;
       let ents = []; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (e) {}
@@ -135,6 +141,8 @@ function inferScope(root, s) {
 
 // ---------- capture (UserPromptSubmit) ----------
 function extractForbids(s) {
+  const alt = /\b(?:use|run|prefer|call|go with)\s+`?[\w./-]+(?:\s[\w./-]+)?`?\s*,?\s+(?:not|instead of|rather than)\s+`?([\w./-]+)`?/i.exec(s);
+  if (alt && !/^(the|a|an|to|that|this|it|just|only)$/i.test(alt[1])) return oneLine(alt[1], 80);
   const b = /`([^`]{2,80})`/.exec(s);
   if (!NEG.test(s)) return '';
   if (b && /\b(run|use|call|execute|push|commit|delete|install|rm|force)\b|^[\w./-]+ /i.test(s)) return oneLine(b[1], 80);
@@ -245,6 +253,17 @@ function cmdMatches(cmd, forbid) {
   const i = c.indexOf(f); if (i < 0) return false;
   return !/[\w-]/.test(c[i - 1] || ' ') && !/[\w-]/.test(c[i + f.length] || ' ');
 }
+const READONLY = /^\s*(ls|cat|head|tail|grep|rg|find|wc|stat|less|more|tree|diff|file|du|pwd|echo\s+[^>]*$|git\s+(status|diff|log|show|branch))\b/;
+function cmdTouchesScope(root, cmd, e) {
+  return String(cmd || '').split(/&&|\|\||;|\|/).some(seg => {
+    if (READONLY.test(seg) && !/>/.test(seg)) return false;
+    return seg.split(/[\s<>"'=()]+/).filter(Boolean).some(t => {
+      if (t.startsWith('-')) return false;
+      const p = rel(root, t); if (!p || p.startsWith('..')) return false;
+      return matchesPath(e, p) || matchesPath(e, p.replace(/\/$/, '') + '/x');
+    });
+  });
+}
 function sessionState() { const f = path.join(os.tmpdir(), 'nsit-' + String(input.session_id || 'x').replace(/\W/g, '') + '.json'); let s = {}; try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {} return { s, done: () => { try { fs.writeFileSync(f, JSON.stringify(s)); } catch (e) {} } }; }
 function preTool() {
   const root = projectRoot(input.cwd || process.cwd());
@@ -252,12 +271,13 @@ function preTool() {
   const entries = load(root).filter(e => e.status !== 'stale' && !expired(root, e));
   const isCmd = tool === 'Bash';
   const fpath = ti.file_path ? rel(root, ti.file_path) : '';
-  const hits = entries.filter(e => e.kind !== 'lesson' && (isCmd ? (e.forbids && cmdMatches(ti.command || '', e.forbids)) : (fpath && !isGlobal(e) && matchesPath(e, fpath) && NEG.test(e.rule))));
+  const hits = entries.filter(e => e.kind !== 'lesson' && (isCmd ? ((e.forbids && cmdMatches(ti.command || '', e.forbids)) || (HARD.test(e.rule) && !isGlobal(e) && cmdTouchesScope(root, ti.command, e))) : (fpath && !isGlobal(e) && matchesPath(e, fpath) && NEG.test(e.rule))));
   const st = sessionState(); const remind = [];
   for (const e of hits) {
-    if (Number(e.broken || 0) >= 1) {
+    const hard = HARD.test(e.rule), again = Number(e.broken || 0) >= 1;
+    if (hard || again) {
       reply('PreToolUse', { permissionDecision: 'deny', permissionDecisionReason:
-        'Blocked by project memory: "' + e.rule + '"' + (e.why !== 'not stated' ? ' Why: ' + e.why + '.' : '') + ' Agreed by ' + e.who + ' on ' + e.when + '; it was already broken before. ' +
+        'Blocked by project memory: "' + e.rule + '"' + (e.why !== 'not stated' ? ' Why: ' + e.why + '.' : '') + ' Agreed by ' + e.who + ' on ' + e.when + (again ? '; it was already broken before. ' : '. ') +
         'If the rule no longer holds, ask the user, then delete .claude/memory/' + e._file + '.' });
       return;
     }

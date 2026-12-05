@@ -5,7 +5,7 @@
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Project memory for Claude Code: remembers agreements and why, expires and corrects them, blocks repeated mistakes."
     }
   ]
 }

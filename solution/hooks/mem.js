@@ -34,7 +34,7 @@ const memDir = root => path.join(root, '.claude', 'memory');
 const exists = (root, p) => { try { return fs.existsSync(path.resolve(root, p)); } catch (e) { return false; } };
 
 // ---------- entries ----------
-const FIELDS = ['kind', 'rule', 'why', 'who', 'when', 'applies-to', 'expires-when', 'status', 'forbids', 'refs', 'broken'];
+const FIELDS = ['kind', 'rule', 'why', 'who', 'when', 'applies-to', 'expires-when', 'status', 'forbids', 'key', 'how', 'note', 'refs', 'broken'];
 function parse(text) {
   const m = /^---\n([\s\S]*?)\n---/.exec(text); if (!m) return null;
   const e = {};
@@ -196,7 +196,7 @@ function prune(root) {
 
 // ---------- hooks ----------
 const reply = (event, extra) => process.stdout.write(JSON.stringify({ hookSpecificOutput: Object.assign({ hookEventName: event }, extra) }));
-const fmt = e => '- ' + e.rule + (e.why && e.why !== 'not stated' ? ' (why: ' + e.why.replace(/^(because|since)\s+/i, '') + ')' : '') + ' [' + (e.who || '?') + ', ' + (e.when || '?') + (e['expires-when'] ? '; until ' + e['expires-when'].replace(/^merged:\s*(.*)/, '$1 is merged').replace(/^\w+:\s*/, '') : '') + ']';
+const fmt = e => '- ' + e.rule + (e.how ? ' How: ' + e.how : '') + (e.note ? ' Note: ' + e.note : '') + (e.why && e.why !== 'not stated' ? ' (why: ' + e.why.replace(/^(because|since)\s+/i, '') + ')' : '') + ' [' + (e.who || '?') + ', ' + (e.when || '?') + (e['expires-when'] ? '; until ' + e['expires-when'].replace(/^merged:\s*(.*)/, '$1 is merged').replace(/^\w+:\s*/, '') : '') + ']';
 
 function sweep(root) { // drop expired, mark stale / revive
   const out = { dropped: [], stale: [], live: [] };
@@ -269,6 +269,33 @@ function preTool() {
   if (remind.length) reply('PreToolUse', { additionalContext: 'Project rule(s) for this action — do not break them again:\n' + remind.map(fmt).join('\n') });
 }
 const keyOf = cmd => norm(redact(cmd)).split(' ').slice(0, 3).join(' ');
+const lessonKey = e => e.key || e.forbids;
+const WRAPPERS = /^(?:corepack|npx|pnpx|bunx|\.\/node_modules\/\.bin\/|node_modules\/\.bin\/|(?:\/[\w.@-]+)+\/)/;
+// "pnpm install" -> {tool:'pnpm', wrapper:''}; "corepack pnpm install" -> {tool:'pnpm', wrapper:'corepack pnpm'}; "./node_modules/.bin/pnpm i" -> wrapper './node_modules/.bin/pnpm'
+function toolOf(cmd) {
+  const w = String(cmd).replace(/^\s*(?:(?:sudo|env|time|exec)\s+|[A-Za-z_]\w*=\S*\s+)*/, '').split(/\s+/).filter(Boolean);
+  if (!w.length) return { tool: '', wrapper: '' };
+  let m;
+  if ((m = /^(?:corepack|npx|pnpx|bunx)$/.exec(w[0])) && w[1]) { const t = w[1].replace(/@.*$/, ''); return { tool: path.basename(t), wrapper: w[0] + ' ' + w[1] }; }
+  if (/\//.test(w[0])) return { tool: path.basename(w[0]), wrapper: w[0] };
+  return { tool: w[0], wrapper: '' };
+}
+// tools an active rule asks for: the positive part of "use pnpm, not npm" -> pnpm
+function requiredTools(e) {
+  if (e.kind === 'lesson') return [];
+  const first = String(e.rule).split(/\b(?:not|instead of|rather than|over|never|don'?t|do not)\b/i)[0];
+  if (!first.trim() || (NEG.test(e.rule) && first.trim().split(/\s+/).length < 2 && !/\b(use|run|using|prefer)\b/i.test(first))) return [];
+  const forb = norm(e.forbids || '');
+  return (first.toLowerCase().match(/[a-z][a-z0-9_.-]{1,}/g) || []).filter(t => !STOP.has(t) && !forb.split(' ').includes(t));
+}
+const rulesNeeding = (root, tool) => load(root).filter(e => e.kind !== 'lesson' && tool && requiredTools(e).includes(tool.toLowerCase()));
+function addTo(e, field, text) {
+  const cur = String(e[field] || '');
+  if (cur.includes(text)) return false;
+  e[field] = (cur ? cur + ' ' : '') + text; e[field] = e[field].slice(-400); return true;
+}
+const NOTFOUND = /command not found|not found in path|not on (?:the )?path|: not found\b|is not recognized as|ENOENT.*spawn|no such file or directory.*\bspawn/i;
+function howToRun(tool) { return 'try `corepack ' + tool + '`, `npx ' + tool + '`, `./node_modules/.bin/' + tool + '`, or the full path from `command -v ' + tool + '`'; }
 function postFailure() {
   const root = projectRoot(input.cwd || process.cwd());
   if (input.is_interrupt) return;
@@ -277,22 +304,44 @@ function postFailure() {
   const lines = redact(errRaw).split('\n').map(l => l.trim()).filter(l => l && !/^exit code/i.test(l));
   if (!lines.length && /^(grep|rg|diff|test|\[|cmp|which|command|git diff)\b/.test(cmd)) return;
   const pick = lines.find(l => /error|not found|no such|missing|cannot|denied|fail|unknown|invalid/i.test(l)) || lines[0] || 'exited with an error';
+  const { tool, wrapper } = toolOf(cmd);
+  const missing = !wrapper && tool && NOTFOUND.test(errRaw) && new RegExp('\\b' + tool.replace(/[^\w-]/g, '') + '\\b', 'i').test(errRaw);
   let hint = '';
   const ns = /(?:npm|pnpm|yarn) (?:run )?([\w:-]+)/.exec(cmd);
-  if (ns && /missing script|not found|unknown/i.test(errRaw)) { try { const sc = Object.keys(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts || {}); if (sc.length) hint = ' Available scripts: ' + sc.slice(0, 10).join(', ') + '.'; } catch (e) {} }
-  const rule = ('`' + cmd + '` fails here: ' + oneLine(pick, 110) + '.' + hint).slice(0, MAX_RULE + 60);
-  const key = keyOf(cmd); const entries = load(root);
-  const old = entries.find(e => e.kind === 'lesson' && e.forbids === key);
-  const e = { kind: 'lesson', rule, why: 'command failed in an earlier session', who: 'observed', when: new Date().toISOString().slice(0, 10), 'applies-to': '*', status: 'active', forbids: key, refs: findRefs(root, cmd).join(', '), broken: old ? Number(old.broken || 0) + 1 : 0 };
+  if (!missing && ns && /missing script|not found|unknown/i.test(errRaw)) { try { const sc = Object.keys(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts || {}); if (sc.length) hint = ' Available scripts: ' + sc.slice(0, 10).join(', ') + '.'; } catch (e) {} }
+  // a tool that is missing from PATH is never "banned": say how to run it
+  const rule = missing ? ('`' + tool + '` is not on PATH here; to run it, ' + howToRun(tool) + '.')
+    : ('`' + cmd + '` fails here: ' + oneLine(pick, 110) + '.' + hint).slice(0, MAX_RULE + 60);
+  const key = missing ? 'notfound ' + tool.toLowerCase() : keyOf(cmd);
+  // a lesson that overlaps an active rule is merged into that rule, never stored as a competing entry
+  const owners = rulesNeeding(root, tool);
+  if (owners.length) {
+    owners.forEach(o => { if (missing) addTo(o, 'how', 'if `' + tool + '` is not on PATH, ' + howToRun(tool) + '.'); else addTo(o, 'note', '`' + cmd + '` failed: ' + oneLine(pick, 90) + '.' + hint); save(root, o); });
+    reply('PostToolUseFailure', { additionalContext: 'Merged into the active rule "' + owners[0].rule + '" (.claude/memory/' + owners[0]._file + '): ' + rule + ' Do not stop using `' + tool + '`; the rule still applies.' });
+    return;
+  }
+  const entries = load(root);
+  const old = entries.find(e => e.kind === 'lesson' && lessonKey(e) === key);
+  const e = { kind: 'lesson', rule, why: 'command failed in an earlier session', who: 'observed', when: new Date().toISOString().slice(0, 10), 'applies-to': '*', status: 'active', key, refs: findRefs(root, cmd).join(', '), broken: old ? Number(old.broken || 0) + 1 : 0 };
   if (old) e._file = old._file;
   save(root, e); prune(root);
   reply('PostToolUseFailure', { additionalContext: 'Recorded in .claude/memory how this project really works: ' + rule });
 }
-function postTool() { // a command that works again retires its lesson
+function postTool() { // a command that works again retires or corrects what was recorded about it
   const root = projectRoot(input.cwd || process.cwd());
   const cmd = String((input.tool_input || {}).command || ''); if (!cmd) return;
-  const key = keyOf(cmd);
-  load(root).filter(e => e.kind === 'lesson' && e.forbids === key).forEach(e => remove(root, e));
+  const { tool, wrapper } = toolOf(cmd);
+  const key = keyOf(cmd), nf = 'notfound ' + String(tool).toLowerCase();
+  const all = load(root);
+  if (wrapper && tool) { // e.g. `corepack pnpm install` worked: the tool is missing from PATH, but this is how to run it
+    const works = '`' + oneLine(cmd, 80) + '` works here (`' + oneLine(wrapper, 40) + '` runs it).';
+    all.filter(e => e.kind === 'lesson' && lessonKey(e) === nf).forEach(e => { e.rule = '`' + tool + '` is not on PATH here; use `' + oneLine(wrapper, 40) + '`. ' + works; e.why = 'confirmed by a command that succeeded'; e.when = new Date().toISOString().slice(0, 10); save(root, e); });
+    rulesNeeding(root, tool).forEach(o => { o.how = '`' + oneLine(wrapper, 40) + '` works when `' + tool + '` is not on PATH (e.g. `' + oneLine(cmd, 60) + '`).'; save(root, o); });
+  } else if (tool) { // plain command works: "not on PATH" is no longer true
+    all.filter(e => e.kind === 'lesson' && lessonKey(e) === nf).forEach(e => remove(root, e));
+    rulesNeeding(root, tool).forEach(o => { if (o.how || o.note) { delete o.how; delete o.note; save(root, o); } });
+  }
+  all.filter(e => e.kind === 'lesson' && lessonKey(e) === key).forEach(e => remove(root, e));
 }
 
 function main() {
@@ -301,4 +350,4 @@ function main() {
   try { input = raw ? JSON.parse(raw) : {}; } catch (e) { input = {}; }
   try { ({ 'session-start': sessionStart, prompt, 'pre-tool': preTool, 'post-failure': postFailure, 'post-tool': postTool })[ev](); } catch (e) { /* a memory hook must never break the session */ }
 }
-if (require.main === module) main(); else module.exports = { redact, capture, expired };
+if (require.main === module) main(); else module.exports = { redact, capture, expired, requiredTools, toolOf };
